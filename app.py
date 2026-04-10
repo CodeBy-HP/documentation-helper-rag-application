@@ -1,3 +1,5 @@
+import json
+
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
@@ -5,14 +7,17 @@ from langchain_openai import AzureChatOpenAI
 from langchain_pinecone import PineconeVectorStore
 
 from src.config import Config
-from src.prompt import SYSTEM_PROMPT
+from src.prompt import ROUTER_PROMPT, SYSTEM_PROMPT
+from src.schema import QueryRouterResponse
 
 from src.utility import (
     build_context,
     build_messages,
+    build_router_messages,
     create_session_id,
     download_embeddings,
     get_history,
+    stream_direct_response,
     stream_chat_events,
     update_chat_history,
 )
@@ -47,6 +52,12 @@ llm = AzureChatOpenAI(
     temperature=Config.LLM_TEMPERATURE,
     api_version=Config.AZURE_OPENAI_API_VERSION,
 )
+router_llm = llm.with_structured_output(QueryRouterResponse)
+
+
+def sse(payload: dict) -> str:
+    """Format payload as an SSE data event."""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 # base endpoint
@@ -67,17 +78,18 @@ async def index(request: Request):
 async def chat(message: str = Form(...), session_id: str = Form(...)):
     """Stream assistant response for a single user message."""
 
-    # retrieve  the matching documents from pinecone
-    docs = retriever.invoke(message)
-
-    # merging the retrieved docs
-    context = build_context(docs)
-
     # get the history of current user
     history = get_history(session_id)
 
-    # build the prompt for LLM
-    messages = build_messages(SYSTEM_PROMPT, context, message, history)
+    # decide if retrieval is needed
+    router_messages = build_router_messages(ROUTER_PROMPT, message, history)
+
+    raw_router_result = router_llm.invoke(router_messages)
+
+    if isinstance(raw_router_result, QueryRouterResponse):
+        router_result = raw_router_result
+    else:
+        router_result = QueryRouterResponse.model_validate(raw_router_result)
 
     # update the chat history window
     def on_complete(answer: str):
@@ -88,13 +100,38 @@ async def chat(message: str = Form(...), session_id: str = Form(...)):
             max_messages=Config.CHAT_WINDOW_MESSAGES,
         )
 
-    # stream the LLM response
-    stream = stream_chat_events(
-        llm=llm,
-        messages=messages,
-        docs=docs,
-        on_complete=on_complete,
-    )
+    if not router_result.retrieval_needed:
+        direct_answer = router_result.direct_response or "Hello! How can I help you today?"
+        def direct_stream():
+            yield sse({"status": "Generating response..."})
+            yield from stream_direct_response(answer=direct_answer, on_complete=on_complete)
+
+        stream = direct_stream()
+    else:
+        def retrieval_stream():
+            yield sse({"status": "Retrieving documents..."})
+
+            # retrieve docs from enhanced query list (fallback to user query)
+            search_queries = router_result.enhanced_queries or [message]
+            docs = []
+            for query in search_queries[:3]:
+                docs.extend(retriever.invoke(query))
+
+            # merge docs into context and build final QA prompt
+            context = build_context(docs)
+            messages = build_messages(SYSTEM_PROMPT, context, message, history)
+
+            yield sse({"status": "Generating response..."})
+
+            # stream the LLM response
+            yield from stream_chat_events(
+                llm=llm,
+                messages=messages,
+                docs=docs,
+                on_complete=on_complete,
+            )
+
+        stream = retrieval_stream()
 
     return StreamingResponse(
         stream,

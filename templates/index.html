@@ -198,6 +198,7 @@
     <main id="chat"></main>
 
     <footer class="composer">
+      <div id="status" style="font-size:0.84rem;color:#64748b;margin:0 0 8px 2px;min-height:18px;"></div>
       <form id="chat-form">
         <input id="message" name="message" placeholder="Ask your question..." required />
         <button id="send-btn" type="submit">Send</button>
@@ -210,6 +211,7 @@
     const chatBox = document.getElementById("chat");
     const messageInput = document.getElementById("message");
     const sendBtn = document.getElementById("send-btn");
+    const statusEl = document.getElementById("status");
     const sessionId = "{{ session_id }}";
 
     function escapeHtml(text) {
@@ -219,21 +221,32 @@
         .replaceAll(">", "&gt;");
     }
 
-    // Minimal markdown renderer for code blocks + inline code.
+    // Minimal markdown renderer for code blocks, inline code, and bold text.
     function renderMarkdown(text) {
       let html = escapeHtml(text);
+      const blocks = [];
 
       // Fenced code blocks: ```lang\n...\n```
       html = html.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
         const label = lang ? `<div style="color:#94a3b8;font-size:0.75rem;margin-bottom:6px;">${lang}</div>` : "";
-        return `<pre><code>${label}${code}</code></pre>`;
+        blocks.push(`<pre><code>${label}${code}</code></pre>`);
+        return `@@BLOCK_${blocks.length - 1}@@`;
       });
 
       // Inline code: `...`
-      html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+      html = html.replace(/`([^`]+)`/g, (_, code) => {
+        blocks.push(`<code>${code}</code>`);
+        return `@@BLOCK_${blocks.length - 1}@@`;
+      });
+
+      // Bold text: **...**
+      html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
 
       // New lines
       html = html.replace(/\n/g, "<br>");
+
+      // Restore protected blocks
+      html = html.replace(/@@BLOCK_(\d+)@@/g, (_, i) => blocks[Number(i)] || "");
       return html;
     }
 
@@ -266,6 +279,7 @@
 
       messageInput.value = "";
       sendBtn.disabled = true;
+      statusEl.textContent = "Working...";
 
       const response = await fetch("/chat", {
         method: "POST",
@@ -294,14 +308,17 @@
             assistantEl.innerHTML = renderMarkdown(assistantText);
           }
 
+          if (payload.status) {
+            statusEl.textContent = payload.status;
+          }
+
           if (payload.error) {
             assistantText += `\n\nError: ${payload.error}`;
             assistantEl.innerHTML = renderMarkdown(assistantText);
           }
 
-          if (payload.done && payload.sources?.length) {
-            assistantText += `\n\nSources:\n- ${payload.sources.join("\n- ")}`;
-            assistantEl.innerHTML = renderMarkdown(assistantText);
+          if (payload.done) {
+            statusEl.textContent = "";
           }
         }
 

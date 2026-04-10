@@ -79,8 +79,23 @@ def stream_chat_events(llm, messages, docs, on_complete=None):
 
         if on_complete:
             on_complete(full_text)
-        sources = [doc.metadata.get("source", "unknown") for doc in docs]
-        yield _sse({"done": True, "sources": sources})
+        yield _sse({"done": True})
+    except Exception as exc:
+        yield _sse({"error": str(exc), "done": True})
+
+
+def stream_direct_response(answer: str, on_complete=None):
+    """
+    About: streams a direct assistant response without retrieval sources
+    Input: answer (str)
+    Output: generator[str]
+    """
+    try:
+        if answer:
+            yield _sse({"token": answer})
+        if on_complete:
+            on_complete(answer)
+        yield _sse({"done": True})
     except Exception as exc:
         yield _sse({"error": str(exc), "done": True})
 
@@ -117,6 +132,18 @@ def build_messages(system_prompt: str, context: str, user_message: str, history)
             "content": f"Context:\n{context}\n\nQuestion:\n{user_message}",
         }
     )
+    return messages
+
+
+def build_router_messages(system_prompt: str, user_message: str, history):
+    """
+    About: builds router messages with prompt, history, and current question
+    Input: system_prompt (str), user_message (str), history (list[dict])
+    Output: list[dict]
+    """
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(history)
+    messages.append({"role": "user", "content": user_message})
     return messages
 
 
